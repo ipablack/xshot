@@ -1,4 +1,4 @@
-name: DumpLib All-in-One Pipeline
+name: DumpLib Fast Pipeline (Ubuntu + macOS Backup)
 
 on:
   push:
@@ -6,14 +6,14 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      macos_runner:
-        description: "خادم البناء الأساسي (ينتقل تلقائياً للبديل عند الضغط)"
+      build_mode:
+        description: "طريقة البناء (fast-linux الأسرع بدون طابور macOS)"
         required: false
-        default: "macos-15"
+        default: "fast-linux"
         type: choice
         options:
+          - fast-linux
           - macos-15
-          - macos-26
       release_tag:
         description: "وسم الإصدار (اختياري، مثل v3.4.0 — اتركه فارغاً لتحديث rolling)"
         required: false
@@ -109,10 +109,102 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  build:
-    name: 2A. Build DumpLib.dylib (Primary)
+  build-fast-linux:
+    name: 2A. Fast Build on Ubuntu (No macOS Queue)
     needs: verify
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    if: inputs.build_mode != 'macos-15'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download normalized project files
+        uses: actions/download-artifact@v4
+        with:
+          name: normalized-project
+          path: .
+
+      - name: Install Theos & iOS SDK (Linux)
+        uses: Randomblock1/theos-action@v1
+
+      - name: Compile DumpLib.dylib on Ubuntu (arm64 + arm64e)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+
+          cat > Makefile << 'MK'
+          ARCHS = arm64 arm64e
+          TARGET = iphone:clang:latest:13.0
+          THEOS_PACKAGE_SCHEME = rootless
+
+          include $(THEOS)/makefiles/common.mk
+
+          LIBRARY_NAME = DumpLib
+          DumpLib_FILES = DumpLib.mm
+          DumpLib_CFLAGS = -fobjc-arc -fobjc-exceptions -fexceptions -O2 -Wno-deprecated-declarations
+          DumpLib_CCFLAGS = -std=c++17
+          DumpLib_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore
+          DumpLib_LIBRARIES = z
+          DumpLib_INSTALL_PATH = @rpath
+
+          include $(THEOS_MAKE_PATH)/library.mk
+          MK
+
+          make FINALPACKAGE=1
+
+          OUT_DYLIB=$(find .theos/obj -name "DumpLib.dylib" | head -n 1)
+          test -f "$OUT_DYLIB" || { echo "::error::DumpLib.dylib not produced"; exit 1; }
+          cp -f "$OUT_DYLIB" build/DumpLib.dylib
+          sha256sum build/DumpLib.dylib > build/SHA256SUMS.txt
+          ls -lh build/DumpLib.dylib
+          cat build/SHA256SUMS.txt
+
+      - name: Upload DumpLib.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumpLib-dylib
+          path: |
+            build/DumpLib.dylib
+            build/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Determine Release Tag
+        id: release_meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib $INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib $REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=rolling" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib rolling build" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          files: |
+            build/DumpLib.dylib
+            build/SHA256SUMS.txt
+          body: |
+            Fast-built `DumpLib.dylib` (`arm64` + `arm64e`) on Ubuntu via Theos from commit `${{ github.sha }}`.
+
+  build-macos-backup:
+    name: 2B. macOS-15 Backup Build
+    needs: [verify, build-fast-linux]
+    if: always() && needs.verify.result == 'success' && needs.build-fast-linux.result != 'success'
+    runs-on: macos-15
     steps:
       - name: Download normalized project files
         uses: actions/download-artifact@v4
@@ -200,106 +292,12 @@ jobs:
             build/DumpLib.dylib
             build/SHA256SUMS.txt
           body: |
-            Auto-built `DumpLib.dylib` (`arm64` + `arm64e`) from commit `${{ github.sha }}`.
-
-  build-fallback:
-    name: 2B. Build DumpLib.dylib (Auto-Fallback Runner)
-    needs: [verify, build]
-    if: always() && needs.verify.result == 'success' && needs.build.result != 'success'
-    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-15' || 'macos-26' }}
-    steps:
-      - name: Download normalized project files
-        uses: actions/download-artifact@v4
-        with:
-          name: normalized-project
-          path: .
-
-      - name: Compile DumpLib.dylib (arm64 + arm64e)
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          mkdir -p build
-
-          FLAGS=(
-            -miphoneos-version-min=12.0
-            -isysroot "$SDK"
-            -dynamiclib
-            -install_name "@rpath/DumpLib.dylib"
-            -fobjc-arc
-            -fobjc-exceptions
-            -fexceptions
-            -O2
-            -std=c++17
-            -Wall
-            -Wno-deprecated-declarations
-            -framework Foundation
-            -framework UIKit
-            -framework CoreGraphics
-            -framework QuartzCore
-            -lz
-          )
-
-          xcrun --sdk iphoneos clang++ -arch arm64 "${FLAGS[@]}" -o build/DumpLib-arm64.dylib DumpLib.mm
-          if xcrun --sdk iphoneos clang++ -arch arm64e "${FLAGS[@]}" -o build/DumpLib-arm64e.dylib DumpLib.mm; then
-            xcrun lipo -create build/DumpLib-arm64.dylib build/DumpLib-arm64e.dylib -output build/DumpLib.dylib
-          else
-            cp build/DumpLib-arm64.dylib build/DumpLib.dylib
-          fi
-
-          codesign --force --sign - --timestamp=none build/DumpLib.dylib || true
-          shasum -a 256 build/DumpLib.dylib > build/SHA256SUMS.txt
-          xcrun lipo -info build/DumpLib.dylib
-          ls -lh build/DumpLib.dylib
-
-      - name: Upload DumpLib.dylib artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: DumpLib-dylib
-          path: |
-            build/DumpLib.dylib
-            build/SHA256SUMS.txt
-          if-no-files-found: error
-
-      - name: Determine Release Tag
-        id: release_meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.release_tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: |
-          if [ -n "$INPUT_TAG" ]; then
-            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-            echo "name=DumpLib $INPUT_TAG" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          elif [ "$REF_TYPE" = "tag" ]; then
-            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "name=DumpLib $REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=rolling" >> "$GITHUB_OUTPUT"
-            echo "name=DumpLib rolling build" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release_meta.outputs.tag }}
-          name: ${{ steps.release_meta.outputs.name }}
-          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
-          files: |
-            build/DumpLib.dylib
-            build/SHA256SUMS.txt
-          body: |
-            Auto-built `DumpLib.dylib` (`arm64` + `arm64e`) via fallback runner from commit `${{ github.sha }}`.
+            Built `DumpLib.dylib` (`arm64` + `arm64e`) on macOS-15 from commit `${{ github.sha }}`.
 
   inject-ipa:
     name: 3. Inject DumpLib into IPA (Optional)
-    needs: [build, build-fallback]
-    if: always() && (needs.build.result == 'success' || needs.build-fallback.result == 'success') && github.event_name == 'workflow_dispatch' && inputs.ipa_url != ''
+    needs: [build-fast-linux, build-macos-backup]
+    if: always() && (needs.build-fast-linux.result == 'success' || needs.build-macos-backup.result == 'success') && github.event_name == 'workflow_dispatch' && inputs.ipa_url != ''
     runs-on: ubuntu-latest
     steps:
       - name: Download normalized project files
@@ -341,8 +339,8 @@ jobs:
 
   deploy-worker:
     name: 4. Deploy Cloudflare Worker (Optional)
-    needs: [build, build-fallback]
-    if: always() && (needs.build.result == 'success' || needs.build-fallback.result == 'success') && (github.event_name != 'workflow_dispatch' || inputs.deploy_worker == true)
+    needs: [build-fast-linux, build-macos-backup]
+    if: always() && (needs.build-fast-linux.result == 'success' || needs.build-macos-backup.result == 'success') && (github.event_name != 'workflow_dispatch' || inputs.deploy_worker == true)
     runs-on: ubuntu-latest
     steps:
       - name: Download normalized project files
