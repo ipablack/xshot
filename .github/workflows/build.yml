@@ -128,7 +128,7 @@ jobs:
   build:
     name: 2. Build DumpLib.dylib & Publish Release
     needs: verify
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Download normalized project files
         uses: actions/download-artifact@v4
