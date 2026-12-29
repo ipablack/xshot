@@ -114,11 +114,14 @@ jobs:
           s = open(p, "r", encoding="utf-8").read()
           s, n = re.subn(r'(?<![_\w])typeof\s*\(', '__typeof__(', s)
           q_fixed = 0
-          bad_q = '@"%@%@ ("%@")"'
-          good_q = '@"%@%@ (\\"%@\\")"'
-          if bad_q in s:
-              s = s.replace(bad_q, good_q)
-              q_fixed = 1
+          for bad_q, good_q in [
+              ('@"%@%@ ("%@")"', '@"%@%@ (\\"%@\\")"'),
+              ('@" %@ — "%@""', '@" %@ — \\"%@\\""'),
+              ('@"%@ — "%@""', '@"%@ — \\"%@\\""'),
+          ]:
+              if bad_q in s:
+                  s = s.replace(bad_q, good_q)
+                  q_fixed += 1
           if "#include <cmath>" not in s and "#include <cstdlib>" in s:
               s = s.replace("#include <cstdlib>", "#include <cstdlib>\n#include <cmath>", 1)
           open(p, "w", encoding="utf-8").write(s)
