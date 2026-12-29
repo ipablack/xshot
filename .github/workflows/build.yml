@@ -1,4 +1,4 @@
-name: Build DumpLib.dylib (Ubuntu Linux + Theos)
+name: Build DumpLib.dylib (Clean Sideload arm64 on Ubuntu)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "وسم الإصدار (اختياري مثل v3.4.1 — اتركه فارغاً لتحديث rolling)"
+        description: "وسم الإصدار (اختياري مثل v3.4.2 — اتركه فارغاً لتحديث rolling)"
         required: false
         default: ""
         type: string
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build DumpLib.dylib (arm64 + arm64e on Ubuntu)
+    name: Build DumpLib.dylib (Clean arm64 for Sideload)
     runs-on: ubuntu-24.04
 
     steps:
@@ -32,24 +32,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates build-essential fakeroot rsync curl perl zip unzip jq git libtinfo6 xz-utils zstd
+            ca-certificates build-essential curl zip unzip jq git libtinfo6 xz-utils zstd
           sudo apt-get install -y --no-install-recommends libxml2 || sudo apt-get install -y --no-install-recommends libxml2-16 || true
 
-      - name: Cache Theos + iOS Toolchain + SDK
+      - name: Cache iOS Clang Toolchain + SDK
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ~/theos
           key: theos-linux-ios-v3-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Setup Theos + Official Linux iOS Clang Toolchain + SDK
+      - name: Setup Official Linux iOS Clang Toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export THEOS="$HOME/theos"
           export ARCH="$(uname -m)"
 
-          echo "==> Cloning Theos..."
+          echo "==> Cloning Theos (for install-sdk)..."
           rm -rf "$THEOS"
           git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
 
@@ -58,8 +58,8 @@ jobs:
           curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${ARCH}.tar.xz" \
             | tar -xJf - -C "$THEOS/toolchain/"
 
-          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
-            echo "::error::Linux iOS clang toolchain not found after extraction."
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang++" ]; then
+            echo "::error::Linux iOS clang++ toolchain not found after extraction."
             exit 1
           fi
 
@@ -84,7 +84,6 @@ jobs:
           set -euo pipefail
           mkdir -p _build
 
-          # Prefer the highest-version DumpLib*.zip if present, otherwise any .zip, otherwise DumpLib.mm in repo
           LATEST_ZIP=$(find . -maxdepth 3 -iname "DumpLib*.zip" -not -path "./.git/*" -not -path "./_build/*" | sort -V | tail -n 1 || true)
           if [ -z "$LATEST_ZIP" ]; then
             LATEST_ZIP=$(find . -maxdepth 3 -iname "*.zip" -not -path "./.git/*" -not -path "./_build/*" | sort -V | tail -n 1 || true)
@@ -107,7 +106,6 @@ jobs:
           echo "==> Selected source file: $SRC_MM"
           cp -f "$SRC_MM" _build/DumpLib.mm
 
-          # Auto-patch strict C++17 & quote escaping compatibility
           python3 - << 'PY'
           import re
           p = "_build/DumpLib.mm"
@@ -128,60 +126,49 @@ jobs:
           print(f"==> Sanitized DumpLib.mm (typeof={n}, quote_fix={q_fixed})")
           PY
 
-      - name: Compile DumpLib.dylib (Universal arm64 + arm64e)
+      - name: Compile DumpLib.dylib (Pure arm64 Sideload-Safe, No Theos library.mk)
         run: |
           set -euo pipefail
           export THEOS="$HOME/theos"
+          export BIN="$THEOS/toolchain/linux/iphone/bin"
+          export PATH="$BIN:$PATH"
 
-          cat > _build/Makefile << 'EOF'
-          TARGET := iphone:clang:latest:14.0
-          ARCHS = arm64 arm64e
-          FINALPACKAGE = 1
+          SDK=$(ls -d "$THEOS/sdks"/iPhoneOS*.sdk | sort -V | tail -n 1)
+          echo "==> Using SDK: $SDK"
+          mkdir -p build
 
-          include $(THEOS)/makefiles/common.mk
+          # Compile directly with clang++ (same clean flags as original DumpLib, pure arm64 for sideloading)
+          "$BIN/clang++" \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$SDK" \
+            -B"$BIN" \
+            -dynamiclib \
+            -install_name "@rpath/DumpLib.dylib" \
+            -fobjc-arc \
+            -fobjc-exceptions \
+            -fexceptions \
+            -O2 \
+            -std=c++17 \
+            -Wno-deprecated-declarations \
+            -Wno-unused-variable \
+            -Wno-unused-function \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -lz \
+            -o build/DumpLib.dylib \
+            _build/DumpLib.mm
 
-          LIBRARY_NAME = DumpLib
-          DumpLib_FILES = DumpLib.mm
-          DumpLib_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore
-          DumpLib_LIBRARIES = z
-          DumpLib_CFLAGS = -fobjc-arc -O2 -std=c++17 -Wno-error -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
-          DumpLib_CCFLAGS = -std=c++17 -Wno-error
-          DumpLib_OBJCCFLAGS = -std=c++17 -Wno-error
-          DumpLib_INSTALL_PATH = @rpath
-
-          include $(THEOS_MAKE_PATH)/library.mk
-          EOF
-
-          cd _build
-          if ! make messages=yes 2>&1 | tee /tmp/build.log; then
-            echo "=== COMPILER ERRORS SUMMARY ==="
-            grep -n "error:" /tmp/build.log | head -n 30 || tail -n 30 /tmp/build.log
-            exit 1
+          echo "==> Binary info:"
+          file build/DumpLib.dylib
+          ls -lh build/DumpLib.dylib
+          if [ -x "$BIN/otool" ]; then
+            echo "==> Linked libraries (otool -L):"
+            "$BIN/otool" -L build/DumpLib.dylib
           fi
-
-          BUILT_DYLIB=$(find .theos/obj -maxdepth 3 -name "DumpLib.dylib" | head -n 1 || true)
-          if [ -z "$BUILT_DYLIB" ] || [ ! -f "$BUILT_DYLIB" ]; then
-            echo "::error::DumpLib.dylib was not produced by make."
-            find .theos -maxdepth 4 || true
-            exit 1
-          fi
-
-          mkdir -p ../build
-          cp -f "$BUILT_DYLIB" ../build/DumpLib.dylib
-
-          # Ensure clean @rpath install name and ad-hoc signature
-          if [ -x "$THEOS/toolchain/linux/iphone/bin/install_name_tool" ]; then
-            "$THEOS/toolchain/linux/iphone/bin/install_name_tool" -id "@rpath/DumpLib.dylib" ../build/DumpLib.dylib || true
-          fi
-          if [ -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
-            "$THEOS/toolchain/linux/iphone/bin/ldid" -S ../build/DumpLib.dylib || true
-          fi
-
-          cd ../build
-          file DumpLib.dylib
-          ls -lh DumpLib.dylib
-          sha256sum DumpLib.dylib > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum build/DumpLib.dylib > build/SHA256SUMS.txt
+          cat build/SHA256SUMS.txt
 
       - name: Upload DumpLib.dylib Artifact
         uses: actions/upload-artifact@v4
@@ -198,7 +185,7 @@ jobs:
           tag_name: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'rolling' }}
           name: DumpLib ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'Rolling Build' }}
           body: |
-            Built automatically on **GitHub Actions (Ubuntu Linux + Theos)** for `arm64` + `arm64e`.
+            Built automatically on **GitHub Actions (Ubuntu Linux, Pure Clang `arm64` Sideload-Safe)**.
             - Commit: `${{ github.sha }}`
           files: |
             build/DumpLib.dylib
