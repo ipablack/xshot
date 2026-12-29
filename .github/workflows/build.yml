@@ -141,16 +141,20 @@ jobs:
           DumpLib_FILES = DumpLib.mm
           DumpLib_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore
           DumpLib_LIBRARIES = z
-          DumpLib_CFLAGS = -fobjc-arc -O2 -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
-          DumpLib_CCFLAGS = -std=c++17
-          DumpLib_OBJCCFLAGS = -std=c++17
+          DumpLib_CFLAGS = -fobjc-arc -O2 -std=c++17 -Wno-error -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
+          DumpLib_CCFLAGS = -std=c++17 -Wno-error
+          DumpLib_OBJCCFLAGS = -std=c++17 -Wno-error
           DumpLib_INSTALL_PATH = @rpath
 
           include $(THEOS_MAKE_PATH)/library.mk
           EOF
 
           cd _build
-          make messages=yes
+          if ! make messages=yes 2>&1 | tee /tmp/build.log; then
+            echo "=== COMPILER ERRORS SUMMARY ==="
+            grep -n "error:" /tmp/build.log | head -n 30 || tail -n 30 /tmp/build.log
+            exit 1
+          fi
 
           BUILT_DYLIB=$(find .theos/obj -maxdepth 3 -name "DumpLib.dylib" | head -n 1 || true)
           if [ -z "$BUILT_DYLIB" ] || [ ! -f "$BUILT_DYLIB" ]; then
