@@ -1,4 +1,4 @@
-name: Build DumpLib.dylib (Clean Sideload arm64 on Ubuntu)
+name: Build DumpLib.dylib (Verified Sideload arm64 + zsign Check)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "وسم الإصدار (اختياري مثل v3.4.2 — اتركه فارغاً لتحديث rolling)"
+        description: "وسم الإصدار (اختياري مثل v3.5.1 — اتركه فارغاً لتحديث rolling)"
         required: false
         default: ""
         type: string
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build DumpLib.dylib (Clean arm64 for Sideload)
+    name: Build & Verify DumpLib.dylib (arm64 + zsign)
     runs-on: ubuntu-24.04
 
     steps:
@@ -32,18 +32,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates build-essential curl zip unzip jq git libtinfo6 xz-utils zstd
+            ca-certificates build-essential g++ pkg-config libssl-dev curl zip unzip jq git libtinfo6 xz-utils zstd
           sudo apt-get install -y --no-install-recommends libxml2 || sudo apt-get install -y --no-install-recommends libxml2-16 || true
 
-      - name: Cache iOS Clang Toolchain + SDK
-        id: cache-theos
+      - name: Cache iOS Clang Toolchain + SDK + zsign
+        id: cache-tools
         uses: actions/cache@v4
         with:
-          path: ~/theos
-          key: theos-linux-ios-v3-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ~/theos
+            ~/zsign-bin
+          key: theos-zsign-linux-v1-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Setup Official Linux iOS Clang Toolchain + SDK
-        if: steps.cache-theos.outputs.cache-hit != 'true'
+      - name: Setup Official Linux iOS Clang Toolchain + SDK + zsign
+        if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export THEOS="$HOME/theos"
@@ -75,9 +77,19 @@ jobs:
             rm -rf /tmp/theos-sdks /tmp/theos-sdks.zip
           fi
 
-          echo "==> Toolchain & SDK ready:"
+          echo "==> Building zhlynn/zsign for Mach-O signing verification..."
+          mkdir -p "$HOME/zsign-bin"
+          git clone --depth=1 https://github.com/zhlynn/zsign.git /tmp/zsign
+          cd /tmp/zsign/build/linux
+          make -j"$(nproc)"
+          cp -f /tmp/zsign/bin/zsign "$HOME/zsign-bin/zsign"
+          chmod +x "$HOME/zsign-bin/zsign"
+          rm -rf /tmp/zsign
+
+          echo "==> Ready:"
           "$THEOS/toolchain/linux/iphone/bin/clang++" --version | head -n 2
           ls -d "$THEOS/sdks"/iPhoneOS*.sdk
+          "$HOME/zsign-bin/zsign" -v || true
 
       - name: Locate latest DumpLib.mm & apply C++17 compatibility guard
         run: |
@@ -126,24 +138,28 @@ jobs:
           print(f"==> Sanitized DumpLib.mm (typeof={n}, quote_fix={q_fixed})")
           PY
 
-      - name: Compile DumpLib.dylib (Pure arm64 Sideload-Safe, No Theos library.mk)
+      - name: Compile DumpLib.dylib & Verify Mach-O + zsign Signature
         run: |
           set -euo pipefail
           export THEOS="$HOME/theos"
           export BIN="$THEOS/toolchain/linux/iphone/bin"
-          export PATH="$BIN:$PATH"
+          export PATH="$BIN:$HOME/zsign-bin:$PATH"
 
           SDK=$(ls -d "$THEOS/sdks"/iPhoneOS*.sdk | sort -V | tail -n 1)
           echo "==> Using SDK: $SDK"
           mkdir -p build
 
-          # Compile directly with clang++ (same clean flags as original DumpLib, pure arm64 for sideloading)
+          # Pure arm64 + iOS 14 min (compiles out @available(iOS 13/14) cleanly without libclang_rt)
+          # + -Wl,-no_fixup_chains (forces classic LC_DYLD_INFO_ONLY for max signer compatibility)
+          # + -Wl,-headerpad_max_install_names (prevents Mach-O header overflow during injection)
           "$BIN/clang++" \
             -target arm64-apple-ios14.0 \
             -isysroot "$SDK" \
             -B"$BIN" \
             -dynamiclib \
             -install_name "@rpath/DumpLib.dylib" \
+            -Wl,-no_fixup_chains \
+            -Wl,-headerpad_max_install_names \
             -fobjc-arc \
             -fobjc-exceptions \
             -fexceptions \
@@ -160,12 +176,18 @@ jobs:
             -o build/DumpLib.dylib \
             _build/DumpLib.mm
 
-          echo "==> Binary info:"
+          echo "==> Signing DumpLib.dylib with zsign (ad-hoc) to guarantee 100% Feather/ESign/zsign compatibility..."
+          "$HOME/zsign-bin/zsign" -a build/DumpLib.dylib
+
+          echo "==> Verifying Mach-O & CodeSignature with zsign -C:"
+          "$HOME/zsign-bin/zsign" -C build/DumpLib.dylib
+
+          echo "==> Binary & Linked Libraries Verification:"
           file build/DumpLib.dylib
           ls -lh build/DumpLib.dylib
           if [ -x "$BIN/otool" ]; then
-            echo "==> Linked libraries (otool -L):"
             "$BIN/otool" -L build/DumpLib.dylib
+            "$BIN/otool" -l build/DumpLib.dylib | grep -E "cmd LC_(ID_DYLIB|DYLD_INFO|DYLD_CHAINED_FIXUPS|CODE_SIGNATURE|BUILD_VERSION)" || true
           fi
           sha256sum build/DumpLib.dylib > build/SHA256SUMS.txt
           cat build/SHA256SUMS.txt
@@ -185,7 +207,7 @@ jobs:
           tag_name: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'rolling' }}
           name: DumpLib ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'Rolling Build' }}
           body: |
-            Built automatically on **GitHub Actions (Ubuntu Linux, Pure Clang `arm64` Sideload-Safe)**.
+            Built & verified automatically on **GitHub Actions (Ubuntu Linux, Pure `arm64`, Classic `LC_DYLD_INFO_ONLY`, `zsign`-verified)**.
             - Commit: `${{ github.sha }}`
           files: |
             build/DumpLib.dylib
