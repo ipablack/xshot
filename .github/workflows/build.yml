@@ -36,40 +36,105 @@ concurrency:
 
 jobs:
   verify:
-    name: 1. Verify Project Files
+    name: 1. Prepare Paths & Verify Files
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Auto-locate project files or extract ZIP
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _workspace
+
+          if [ -f "DumpLib.mm" ]; then
+            echo "Found DumpLib.mm in repository root."
+            SRC_ROOT="."
+          else
+            FOUND=$(find . -maxdepth 4 -iname "DumpLib.mm" -not -path "./.git/*" -not -path "./_workspace/*" | head -n 1 || true)
+            if [ -n "$FOUND" ]; then
+              SRC_ROOT="$(dirname "$FOUND")"
+              echo "Found DumpLib.mm inside subfolder: $SRC_ROOT"
+            else
+              ZIP_FOUND=$(find . -maxdepth 3 -iname "*.zip" -not -path "./.git/*" -not -path "./_workspace/*" | head -n 1 || true)
+              if [ -n "$ZIP_FOUND" ]; then
+                echo "Extracting archive: $ZIP_FOUND"
+                mkdir -p _unzipped
+                unzip -qo "$ZIP_FOUND" -d _unzipped
+                FOUND_IN_ZIP=$(find _unzipped -maxdepth 4 -iname "DumpLib.mm" | head -n 1 || true)
+                if [ -z "$FOUND_IN_ZIP" ]; then
+                  echo "::error::Archive $ZIP_FOUND does not contain DumpLib.mm"
+                  exit 1
+                fi
+                SRC_ROOT="$(dirname "$FOUND_IN_ZIP")"
+                echo "Found DumpLib.mm inside extracted folder: $SRC_ROOT"
+              else
+                echo "::error::DumpLib.mm not found in root, subfolders, or any .zip archive."
+                echo "Please upload DumpLib_v3_Pro_Tank.zip (or its extracted files) to the repository."
+                exit 1
+              fi
+            fi
+          fi
+
+          # Ensure standard directory layout inside _workspace
+          mkdir -p _workspace/tools _workspace/scripts _workspace/worker/src
+
+          # Copy main source file with exact casing
+          MAIN_FILE=$(find "$SRC_ROOT" -maxdepth 1 -iname "DumpLib.mm" | head -n 1)
+          cp -f "$MAIN_FILE" _workspace/DumpLib.mm
+
+          # Copy optional helper files/folders if present
+          [ -f "$SRC_ROOT/tools/inject_ipa.py" ] && cp -f "$SRC_ROOT/tools/inject_ipa.py" _workspace/tools/inject_ipa.py || true
+          [ -f "$SRC_ROOT/scripts/build_local.sh" ] && cp -f "$SRC_ROOT/scripts/build_local.sh" _workspace/scripts/build_local.sh || true
+          [ -f "$SRC_ROOT/worker/wrangler.toml" ] && cp -f "$SRC_ROOT/worker/wrangler.toml" _workspace/worker/wrangler.toml || true
+          [ -f "$SRC_ROOT/worker/src/index.js" ] && cp -f "$SRC_ROOT/worker/src/index.js" _workspace/worker/src/index.js || true
+          [ -f "$SRC_ROOT/README_AR.md" ] && cp -f "$SRC_ROOT/README_AR.md" _workspace/README_AR.md || true
+          [ -f "$SRC_ROOT/STATUS.md" ] && cp -f "$SRC_ROOT/STATUS.md" _workspace/STATUS.md || true
+
+          echo "=== Normalized Workspace Layout ==="
+          find _workspace -maxdepth 3 -type f | sort
+
       - name: Verify source and helper scripts
         shell: bash
         run: |
           set -euo pipefail
-          test -f DumpLib.mm || { echo "::error::DumpLib.mm not found"; exit 1; }
+          test -f _workspace/DumpLib.mm || { echo "::error::DumpLib.mm missing after prepare step"; exit 1; }
 
-          if [ -f tools/inject_ipa.py ]; then
-            python3 -m py_compile tools/inject_ipa.py
+          if [ -f _workspace/tools/inject_ipa.py ]; then
+            python3 -m py_compile _workspace/tools/inject_ipa.py
             echo "OK: tools/inject_ipa.py"
           fi
 
-          if [ -f scripts/build_local.sh ]; then
-            bash -n scripts/build_local.sh
+          if [ -f _workspace/scripts/build_local.sh ]; then
+            bash -n _workspace/scripts/build_local.sh
             echo "OK: scripts/build_local.sh"
           fi
 
-          if [ -f worker/src/index.js ]; then
-            node --input-type=module --check < worker/src/index.js
+          if [ -f _workspace/worker/src/index.js ]; then
+            node --input-type=module --check < _workspace/worker/src/index.js
             echo "OK: worker/src/index.js"
           fi
+
+      - name: Upload normalized project files
+        uses: actions/upload-artifact@v4
+        with:
+          name: normalized-project
+          path: _workspace/
+          retention-days: 1
+          if-no-files-found: error
 
   build:
     name: 2. Build DumpLib.dylib & Publish Release
     needs: verify
     runs-on: macos-14
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download normalized project files
+        uses: actions/download-artifact@v4
+        with:
+          name: normalized-project
+          path: .
 
       - name: Show Xcode & iOS SDK
         run: |
@@ -114,11 +179,8 @@ jobs:
           codesign --force --sign - --timestamp=none build/DumpLib.dylib || true
           shasum -a 256 build/DumpLib.dylib > build/SHA256SUMS.txt
 
-          echo "=== Architectures ==="
           xcrun lipo -info build/DumpLib.dylib
-          echo "=== Linked Libraries ==="
           otool -L build/DumpLib.dylib
-          echo "=== Output Files ==="
           ls -lh build/DumpLib.dylib build/SHA256SUMS.txt
           cat build/SHA256SUMS.txt
 
@@ -184,8 +246,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.ipa_url != ''
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download normalized project files
+        uses: actions/download-artifact@v4
+        with:
+          name: normalized-project
+          path: .
 
       - name: Download DumpLib.dylib artifact
         uses: actions/download-artifact@v4
@@ -206,7 +271,6 @@ jobs:
           test -f tools/inject_ipa.py || { echo "::error::tools/inject_ipa.py not found"; exit 1; }
           mkdir -p out
 
-          echo "Downloading IPA..."
           curl -fsSL --retry 3 -o input.ipa "$IPA_URL"
 
           ARGS=(--ipa input.ipa --dylib build/DumpLib.dylib --out out/App-DumpLib-unsigned.ipa)
@@ -239,8 +303,11 @@ jobs:
     if: always() && needs.build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.deploy_worker == true)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download normalized project files
+        uses: actions/download-artifact@v4
+        with:
+          name: normalized-project
+          path: .
 
       - name: Deploy Worker with Wrangler
         shell: bash
