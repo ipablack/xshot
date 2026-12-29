@@ -1,0 +1,285 @@
+name: DumpLib All-in-One Pipeline
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "وسم الإصدار (اختياري، مثل v3.0.0 — اتركه فارغاً لتحديث rolling)"
+        required: false
+        default: ""
+        type: string
+      deploy_worker:
+        description: "نشر Cloudflare Worker تلقائياً (يتطلب CLOUDFLARE_API_TOKEN)"
+        required: false
+        default: true
+        type: boolean
+      ipa_url:
+        description: "رابط مباشر لملف IPA لدمج DumpLib.dylib فيه (اختياري)"
+        required: false
+        default: ""
+        type: string
+      strip_signature:
+        description: "إزالة التوقيع القديم قبل الدمج (--strip-signature)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dumplib-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 1. Verify Project Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify source and helper scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f DumpLib.mm || { echo "::error::DumpLib.mm not found"; exit 1; }
+
+          if [ -f tools/inject_ipa.py ]; then
+            python3 -m py_compile tools/inject_ipa.py
+            echo "OK: tools/inject_ipa.py"
+          fi
+
+          if [ -f scripts/build_local.sh ]; then
+            bash -n scripts/build_local.sh
+            echo "OK: scripts/build_local.sh"
+          fi
+
+          if [ -f worker/src/index.js ]; then
+            node --input-type=module --check < worker/src/index.js
+            echo "OK: worker/src/index.js"
+          fi
+
+  build:
+    name: 2. Build DumpLib.dylib & Publish Release
+    needs: verify
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile DumpLib.dylib (arm64 + arm64e)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p build
+
+          FLAGS=(
+            -miphoneos-version-min=12.0
+            -isysroot "$SDK"
+            -dynamiclib
+            -install_name "@rpath/DumpLib.dylib"
+            -fobjc-arc
+            -fobjc-exceptions
+            -fexceptions
+            -O2
+            -std=c++17
+            -Wall
+            -Wno-deprecated-declarations
+            -framework Foundation
+            -framework UIKit
+            -framework CoreGraphics
+            -framework QuartzCore
+            -lz
+          )
+
+          xcrun --sdk iphoneos clang++ -arch arm64 "${FLAGS[@]}" -o build/DumpLib-arm64.dylib DumpLib.mm
+
+          if xcrun --sdk iphoneos clang++ -arch arm64e "${FLAGS[@]}" -o build/DumpLib-arm64e.dylib DumpLib.mm; then
+            xcrun lipo -create build/DumpLib-arm64.dylib build/DumpLib-arm64e.dylib -output build/DumpLib.dylib
+          else
+            echo "::warning::arm64e slice failed, falling back to arm64 only"
+            cp build/DumpLib-arm64.dylib build/DumpLib.dylib
+          fi
+
+          codesign --force --sign - --timestamp=none build/DumpLib.dylib || true
+          shasum -a 256 build/DumpLib.dylib > build/SHA256SUMS.txt
+
+          echo "=== Architectures ==="
+          xcrun lipo -info build/DumpLib.dylib
+          echo "=== Linked Libraries ==="
+          otool -L build/DumpLib.dylib
+          echo "=== Output Files ==="
+          ls -lh build/DumpLib.dylib build/SHA256SUMS.txt
+          cat build/SHA256SUMS.txt
+
+      - name: Upload DumpLib.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumpLib-dylib
+          path: |
+            build/DumpLib.dylib
+            build/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Determine Release Tag
+        id: release_meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib $INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib $REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=rolling" >> "$GITHUB_OUTPUT"
+            echo "name=DumpLib rolling build" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          files: |
+            build/DumpLib.dylib
+            build/SHA256SUMS.txt
+          body: |
+            Auto-built `DumpLib.dylib` (`arm64` + `arm64e`) from commit `${{ github.sha }}`.
+
+      - name: Write Build Summary
+        shell: bash
+        env:
+          TAG: ${{ steps.release_meta.outputs.tag }}
+        run: |
+          {
+            echo "## DumpLib Build Summary"
+            echo "- **Release Tag:** \`$TAG\`"
+            echo "- **Architectures:** \`$(xcrun lipo -archs build/DumpLib.dylib)\`"
+            echo "- **SHA-256:** \`$(awk '{print $1}' build/SHA256SUMS.txt)\`"
+            echo "- **Download:** https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  inject-ipa:
+    name: 3. Inject DumpLib into IPA (Optional)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.ipa_url != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download DumpLib.dylib artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: DumpLib-dylib
+          path: build
+
+      - name: Install LIEF
+        run: python3 -m pip install --quiet --upgrade pip lief
+
+      - name: Download IPA & Inject DumpLib.dylib
+        shell: bash
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+          STRIP_SIG: ${{ inputs.strip_signature }}
+        run: |
+          set -euo pipefail
+          test -f tools/inject_ipa.py || { echo "::error::tools/inject_ipa.py not found"; exit 1; }
+          mkdir -p out
+
+          echo "Downloading IPA..."
+          curl -fsSL --retry 3 -o input.ipa "$IPA_URL"
+
+          ARGS=(--ipa input.ipa --dylib build/DumpLib.dylib --out out/App-DumpLib-unsigned.ipa)
+          if [ "$STRIP_SIG" = "true" ]; then
+            ARGS+=(--strip-signature)
+          fi
+
+          python3 tools/inject_ipa.py "${ARGS[@]}"
+          ls -lh out/App-DumpLib-unsigned.ipa
+
+      - name: Upload Injected IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumpLib-injected-ipa
+          path: out/App-DumpLib-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Write Injection Summary
+        shell: bash
+        run: |
+          {
+            echo "## IPA Injection Completed"
+            echo "- Artifact **\`DumpLib-injected-ipa\`** is ready to download."
+            echo "- The IPA is **unsigned** — resign it with your developer certificate before installing."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-worker:
+    name: 4. Deploy Cloudflare Worker (Optional)
+    needs: build
+    if: always() && needs.build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.deploy_worker == true)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy Worker with Wrangler
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f worker/wrangler.toml ]; then
+            echo "worker/wrangler.toml not found — skipping Worker deployment."
+            exit 0
+          fi
+
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN secret is not set — skipping Worker deployment."
+            {
+              echo "## Cloudflare Worker Skipped"
+              echo "Add \`CLOUDFLARE_API_TOKEN\` (and optionally \`CLOUDFLARE_ACCOUNT_ID\`) in **Settings → Secrets and variables → Actions** to enable auto-deploy."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          python3 - << 'PYEOF'
+          import os, re
+          p = "worker/wrangler.toml"
+          repo = os.environ["GITHUB_REPO"]
+          with open(p, "r", encoding="utf-8") as f:
+              txt = f.read()
+          txt = re.sub(r'GITHUB_REPO\s*=\s*"[^"]*"', f'GITHUB_REPO = "{repo}"', txt)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(txt)
+          PYEOF
+
+          cd worker
+          npx --yes wrangler@3 deploy
+
+          {
+            echo "## Cloudflare Worker Deployed"
+            echo "- Synced \`GITHUB_REPO\` to \`$GITHUB_REPO\` and deployed via Wrangler."
+          } >> "$GITHUB_STEP_SUMMARY"
