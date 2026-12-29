@@ -22,7 +22,7 @@ concurrency:
 jobs:
   build:
     name: Build DumpLib.dylib (arm64 + arm64e on Ubuntu)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -32,14 +32,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential fakeroot rsync curl perl zip unzip jq git libxml2 libtinfo6 xz-utils zstd
+            ca-certificates build-essential fakeroot rsync curl perl zip unzip jq git libtinfo6 xz-utils zstd
+          sudo apt-get install -y --no-install-recommends libxml2 || sudo apt-get install -y --no-install-recommends libxml2-16 || true
 
       - name: Cache Theos + iOS Toolchain + SDK
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-linux-ios-v1-${{ runner.os }}-${{ runner.arch }}
+          key: theos-linux-ios-v3-${{ runner.os }}-${{ runner.arch }}
 
       - name: Setup Theos + Official Linux iOS Clang Toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -78,7 +79,7 @@ jobs:
           "$THEOS/toolchain/linux/iphone/bin/clang++" --version | head -n 2
           ls -d "$THEOS/sdks"/iPhoneOS*.sdk
 
-      - name: Locate latest DumpLib.mm (from ZIP or repo)
+      - name: Locate latest DumpLib.mm & apply C++17 compatibility guard
         run: |
           set -euo pipefail
           mkdir -p _build
@@ -106,6 +107,18 @@ jobs:
           echo "==> Selected source file: $SRC_MM"
           cp -f "$SRC_MM" _build/DumpLib.mm
 
+          # Auto-patch strict C++17 compatibility (typeof -> __typeof__, ensure <cmath>)
+          python3 - << 'PY'
+          import re
+          p = "_build/DumpLib.mm"
+          s = open(p, "r", encoding="utf-8").read()
+          s, n = re.subn(r'(?<![_\w])typeof\s*\(', '__typeof__(', s)
+          if "#include <cmath>" not in s and "#include <cstdlib>" in s:
+              s = s.replace("#include <cstdlib>", "#include <cstdlib>\n#include <cmath>", 1)
+          open(p, "w", encoding="utf-8").write(s)
+          print(f"==> Sanitized DumpLib.mm (replaced {n} typeof occurrences)")
+          PY
+
       - name: Compile DumpLib.dylib (Universal arm64 + arm64e)
         run: |
           set -euo pipefail
@@ -124,6 +137,7 @@ jobs:
           DumpLib_LIBRARIES = z
           DumpLib_CFLAGS = -fobjc-arc -O2 -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
           DumpLib_CCFLAGS = -std=c++17
+          DumpLib_OBJCCFLAGS = -std=c++17
           DumpLib_INSTALL_PATH = @rpath
 
           include $(THEOS_MAKE_PATH)/library.mk
